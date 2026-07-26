@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 import string
 import time
 import wave
@@ -18,17 +19,92 @@ from typing import Any
 
 import numpy as np
 
+from voice2text import audio as audio_utils
 from voice2text import config
 
 logger = logging.getLogger(__name__)
 
-# whisper.cpp misbehaves on sub-1s input; pad shorter utterances with trailing
-# silence up to this length before inference.
+# whisper.cpp misbehaves on sub-1s input; pad shorter utterances up to this
+# length before inference (with dither, not zeros — see audio.pad_to_seconds).
 _MIN_INFERENCE_SECONDS: float = 1.1
 
 # A transcript containing nothing but these characters is a hallucination
 # artifact (whisper emits "...", "…" etc. on silence) and gets discarded.
 _JUNK_CHARS: frozenset[str] = frozenset(string.punctuation + string.whitespace + "…")
+
+# Bracketed/parenthesised/asterisked spans, e.g. "[BLANK_AUDIO]", "(click)",
+# "*sighs*". Whisper uses these to annotate sound events, never to transcribe
+# speech — nobody dictates a literal "[" without saying "open bracket".
+_ANNOTATION_SPAN = re.compile(r"[\[(\*][^\[\]()\*]{0,40}[\])\*]")
+
+# Words that make a bracketed span an obvious non-speech annotation. Kept
+# alongside the "all caps" rule so both "[BLANK_AUDIO]" and "(clicking)" go.
+_NON_SPEECH_WORDS: frozenset[str] = frozenset(
+    """
+    blank_audio blank audio silence silent no_speech nospeech speech inaudible unintelligible
+    click clicks clicking clack tap tapping typing keyboard keystrokes mouse
+    music musical singing song humming hum beep beeping buzzer buzzing ringing ring
+    laughter laughs laughing chuckles giggles applause clapping cheering
+    noise static background wind breathing breath sighs sigh sniffs coughs cough throat
+    pause silence_ end_of_audio footsteps door phone notification chime
+    """.split()
+)
+
+# Whole transcripts that are pure hallucination. Whisper produces these from
+# silence and near-silence with high confidence; they are the model's YouTube
+# training data bleeding through. Only dropped when they are the ENTIRE output,
+# so a genuine "thank you" inside a sentence survives.
+_HALLUCINATION_TRANSCRIPTS: frozenset[str] = frozenset(
+    """
+    you
+    thank you
+    thank you.
+    thanks
+    thank you very much
+    thank you for watching
+    thanks for watching
+    thanks for watching!
+    please subscribe
+    subscribe to my channel
+    bye
+    bye.
+    bye bye
+    okay
+    oh
+    so
+    the
+    yeah
+    hmm
+    mm
+    mhm
+    uh
+    um
+    .
+    silence
+    end of audio
+    transcription by castingwords
+    subtitles by the amara.org community
+    """.strip().splitlines()
+)
+_HALLUCINATION_TRANSCRIPTS = frozenset(s.strip().lower() for s in _HALLUCINATION_TRANSCRIPTS if s)
+
+
+def beam_for(seconds: float, max_beam: int = config.BEAM_SIZE) -> int:
+    """Beam width to use for an utterance of ``seconds``.
+
+    Beam search cost scales with the number of decoded tokens, so a wide beam
+    is nearly free on a short utterance and expensive on a long one. Measured
+    on turbo-q5 (M4 Pro), a fixed beam of 5 ran 602ms at 2s but 938ms at 20s —
+    well past the 700ms budget. Tapering holds the whole range near 600-735ms
+    while keeping the widest beam for short utterances, which is where nearly
+    all dictation lands.
+
+    Never exceeds ``max_beam``, so ``--beam-size 1`` stays greedy throughout.
+    """
+    for max_seconds, beam in config.BEAM_TAPER:
+        if seconds <= max_seconds:
+            return max(1, min(max_beam, beam))
+    return 1
 
 
 def too_short(audio: np.ndarray, samplerate: int = config.SAMPLE_RATE) -> bool:
@@ -40,10 +116,64 @@ def too_short(audio: np.ndarray, samplerate: int = config.SAMPLE_RATE) -> bool:
     return audio.size < config.MIN_UTTERANCE_SECONDS * samplerate
 
 
+def _is_non_speech_annotation(span: str) -> bool:
+    """True if a bracketed span is a sound-event annotation, not dictated text."""
+    inner = span.strip("[]()*").strip()
+    if not inner:
+        return True
+    # "[BLANK_AUDIO]", "[MUSIC PLAYING]" — whisper shouts its annotations.
+    letters = [c for c in inner if c.isalpha()]
+    if letters and all(c.isupper() for c in letters):
+        return True
+    words = re.split(r"[\s_]+", inner.lower())
+    return any(w in _NON_SPEECH_WORDS for w in words if w)
+
+
+def strip_annotations(text: str) -> str:
+    """Remove whisper's non-speech annotations from a transcript.
+
+    ``[BLANK_AUDIO]`` on a mistimed key tap and ``(click)`` on the sound of the
+    Fn key itself are the two artifacts that most visibly leak into pasted
+    text. A span is removed when it reads as a sound-event annotation, or when
+    it is the entire transcript (in which case there is no speech to keep).
+    """
+    if not text or not any(ch in text for ch in "[(*"):
+        return text
+
+    whole = text.strip()
+    if _ANNOTATION_SPAN.fullmatch(whole):
+        return ""
+
+    def _replace(match: re.Match[str]) -> str:
+        span = match.group(0)
+        return "" if _is_non_speech_annotation(span) else span
+
+    out = _ANNOTATION_SPAN.sub(_replace, text)
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
+def is_hallucination(text: str) -> bool:
+    """True if the whole transcript is a known silence-hallucination phrase."""
+    stripped = text.strip().lower()
+    if not stripped:
+        return False
+    # Compare with and without trailing punctuation so "You." matches "you".
+    bare = stripped.strip(string.punctuation + string.whitespace + "…")
+    return stripped in _HALLUCINATION_TRANSCRIPTS or bare in _HALLUCINATION_TRANSCRIPTS
+
+
 def clean_text(raw: str) -> str:
-    """Strip whitespace; return "" if only punctuation/whitespace remains."""
-    text = raw.strip()
+    """Strip annotations and whitespace; return "" if nothing real remains.
+
+    The order matters: annotations come off first, so "[BLANK_AUDIO]" collapses
+    to "" rather than being treated as legitimate text that merely contains
+    punctuation.
+    """
+    text = strip_annotations(raw).strip()
     if not text or all(ch in _JUNK_CHARS for ch in text):
+        return ""
+    if is_hallucination(text):
+        logger.debug("discarded known hallucination transcript %r", text)
         return ""
     return text
 
@@ -104,8 +234,10 @@ class Transcriber:
         self,
         model_name: str = config.MODEL_NAME,
         remove_fillers_enabled: bool = config.REMOVE_FILLERS,
+        beam_size: int = config.BEAM_SIZE,
     ) -> None:
         self._remove_fillers = remove_fillers_enabled
+        self._beam_size = beam_size
         # Lazy import: module import must succeed without pywhispercpp.
         from pywhispercpp.model import Model
 
@@ -115,6 +247,11 @@ class Transcriber:
             "print_realtime": False,
             "print_progress": False,
         }
+        # Beam search is chosen by the CONSTRUCTOR's sampling strategy
+        # (0 = greedy, 1 = beam search) — passing beam_search params to
+        # transcribe() alone leaves decoding greedy and changes nothing.
+        if beam_size > 1:
+            kwargs["params_sampling_strategy"] = 1
         # Silence whisper.cpp's C++ log chatter where the binding supports it;
         # older pywhispercpp versions lack the parameter.
         if "redirect_whispercpp_logs_to" in inspect.signature(Model.__init__).parameters:
@@ -130,17 +267,61 @@ class Transcriber:
             self._model = Model(model_name, **kwargs)
         loaded = time.perf_counter()
 
+        self._decode_params = self._build_decode_params()
+
         # First Metal inference pays ~1s of kernel compilation — eat that cost
-        # now, on 1s of silence, not on the user's first real utterance.
-        self._model.transcribe(np.zeros(config.SAMPLE_RATE, dtype=np.float32))
+        # now, not on the user's first real utterance. Warm up on faint noise
+        # rather than digital zeros so this dry run exercises the same path a
+        # real utterance takes.
+        warm = audio_utils.pad_to_seconds(np.zeros(0, dtype=np.float32), 1.0)
+        self._model.transcribe(warm, **self._decode_params)
         warmed = time.perf_counter()
 
         logger.info(
-            "model %s loaded in %.0f ms, warmup inference %.0f ms",
+            "model %s loaded in %.0f ms, warmup inference %.0f ms (%s decoding)",
             model_name,
             (loaded - start) * 1000,
             (warmed - loaded) * 1000,
+            f"beam search, size {beam_size}" if beam_size > 1 else "greedy",
         )
+
+    def _build_decode_params(self) -> dict[str, Any]:
+        """Per-call whisper params: hallucination guards plus beam settings.
+
+        Params are probed against the installed pywhispercpp rather than
+        assumed — the binding raises on unknown keys and the set has changed
+        across versions.
+        """
+        candidate: dict[str, Any] = {
+            "entropy_thold": config.ENTROPY_THOLD,
+            "logprob_thold": config.LOGPROB_THOLD,
+            "no_speech_thold": config.NO_SPEECH_THOLD,
+            "temperature": config.TEMPERATURE,
+            "no_context": config.NO_CONTEXT,
+            "suppress_blank": True,
+        }
+        if self._beam_size > 1:
+            candidate["beam_search"] = {
+                "beam_size": self._beam_size,
+                "patience": config.BEAM_PATIENCE,
+            }
+        self._beam_supported = True
+
+        try:
+            from pywhispercpp.constants import PARAMS_SCHEMA
+        except ImportError:
+            return candidate
+
+        supported = {k: v for k, v in candidate.items() if k in PARAMS_SCHEMA}
+        dropped = sorted(set(candidate) - set(supported))
+        if dropped:
+            logger.debug("whisper params unsupported by this binding, skipped: %s", dropped)
+        self._beam_supported = "beam_search" in supported
+        return supported
+
+    def _beam_for(self, seconds: float) -> int:
+        """Beam width for an utterance of this length, capped by the config."""
+        return beam_for(seconds, self._beam_size)
 
     def transcribe(self, audio: np.ndarray, initial_prompt: str = "") -> str:
         """Transcribe 16kHz mono float32 audio in [-1, 1].
@@ -149,20 +330,32 @@ class Transcriber:
         names, jargon); the caller builds it so this module stays decoupled
         from the vocabulary store. Returns "" for too-short or junk utterances.
         """
+        raw_seconds = audio.size / config.SAMPLE_RATE
         if too_short(audio):
             logger.debug(
                 "dropped %.2fs utterance (below %.2fs threshold)",
-                audio.size / config.SAMPLE_RATE,
+                raw_seconds,
                 config.MIN_UTTERANCE_SECONDS,
             )
             return ""
 
-        min_samples = int(_MIN_INFERENCE_SECONDS * config.SAMPLE_RATE)
-        if audio.size < min_samples:
-            audio = np.pad(audio, (0, min_samples - audio.size))
+        # Gate on actual speech BEFORE inference. This is what stops a stray Fn
+        # tap from producing "[BLANK_AUDIO]" or "you": whisper is never asked.
+        # It also saves the full inference cost on non-utterances.
+        if config.VAD_ENABLED and not audio_utils.has_speech(audio):
+            logger.debug("dropped %.2fs utterance: no speech detected", raw_seconds)
+            return ""
+
+        audio = audio_utils.prepare(audio)
+        audio = audio_utils.pad_to_seconds(audio, _MIN_INFERENCE_SECONDS)
 
         start = time.perf_counter()
-        kwargs = {"initial_prompt": initial_prompt} if initial_prompt else {}
+        kwargs = dict(self._decode_params)
+        if initial_prompt:
+            kwargs["initial_prompt"] = initial_prompt
+        if self._beam_supported:
+            beam = self._beam_for(audio.size / config.SAMPLE_RATE)
+            kwargs["beam_search"] = {"beam_size": beam, "patience": config.BEAM_PATIENCE}
         segments = self._model.transcribe(audio, **kwargs)
         elapsed_ms = (time.perf_counter() - start) * 1000
         text = " ".join(segment.text.strip() for segment in segments)

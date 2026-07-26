@@ -14,6 +14,7 @@ with slow callbacks (``kCGEventTapDisabledByTimeout``). Handlers passed to
 from __future__ import annotations
 
 import logging
+import subprocess
 from collections.abc import Callable
 
 import Quartz
@@ -21,6 +22,63 @@ import Quartz
 from voice2text import config
 
 logger = logging.getLogger(__name__)
+
+# System Settings -> Keyboard -> "Press 🌐 key to". macOS stores the choice as
+# AppleFnUsageType in com.apple.HIToolbox.
+_FN_USAGE_LABELS: dict[int, str] = {
+    0: "Do Nothing",
+    1: "Change Input Source",
+    2: "Show Emoji & Symbols",
+    3: "Start Dictation",
+}
+_FN_USAGE_OK = 0
+
+
+def fn_key_conflict() -> str:
+    """Describe how macOS itself reacts to the Fn key, or "" if it does not.
+
+    A quick tap of Fn is both our dictation trigger and, by default on modern
+    macOS, the Emoji & Symbols picker — which is why tapping the key pops up
+    the emoji panel and steals focus mid-dictation. We cannot change this
+    setting for the user (it is a system preference), but silently fighting it
+    is worse than telling them which switch to flip.
+
+    Returns a human-readable warning, or "" when the setting is out of our way.
+    """
+    try:
+        out = subprocess.run(
+            ["defaults", "read", "com.apple.HIToolbox", "AppleFnUsageType"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+    if out.returncode != 0:
+        # Key absent: macOS is using its own default, which on current versions
+        # opens the Emoji & Symbols picker.
+        value = None
+    else:
+        try:
+            value = int(out.stdout.strip())
+        except ValueError:
+            return ""
+
+    if value == _FN_USAGE_OK:
+        return ""
+
+    behaviour = (
+        _FN_USAGE_LABELS.get(value, "an unknown action")
+        if value is not None
+        else ("the system default (Show Emoji & Symbols)")
+    )
+    return (
+        f'macOS is set to make the Fn key do "{behaviour}". A quick tap will open that '
+        "instead of (or as well as) dictating, and it can steal focus mid-paste.\n"
+        '  Fix: System Settings -> Keyboard -> "Press \U0001f310 key to" -> "Do Nothing".'
+    )
+
 
 _PERMISSION_HELP = (
     "Could not create the keyboard event tap: macOS is blocking input monitoring for the "

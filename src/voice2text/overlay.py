@@ -257,6 +257,73 @@ class Overlay:
             self._panel.orderOut_(None)
 
 
+class Toast:
+    """A brief bottom-center message that never takes focus.
+
+    Exists so the app can *say* what it just did. Correction learning used to
+    report only to the terminal log, so from the user's side it looked like
+    nothing was being learned at all — the app was quietly rewriting its own
+    vocabulary with no way to notice, confirm, or object.
+    """
+
+    _WIDTH = 340
+    _HEIGHT = 44
+
+    def __init__(self) -> None:
+        self._panel: NSPanel | None = None
+        self._label: NSTextField | None = None
+        self._timer: NSTimer | None = None
+        self._close_action = _Action.alloc().initWithCallable_(self.hide)
+
+    def _ensure(self) -> None:
+        if self._panel is not None:
+            return
+        panel = _make_panel(self._WIDTH, self._HEIGHT, activating_controls=False)
+        card = _CardView.alloc().initWithFrame_(NSMakeRect(0, 0, self._WIDTH, self._HEIGHT))
+        card.setWantsLayer_(True)
+        panel.setContentView_(card)
+
+        label = NSTextField.alloc().initWithFrame_(
+            NSMakeRect(14, 0, self._WIDTH - 28, self._HEIGHT)
+        )
+        label.setBezeled_(False)
+        label.setDrawsBackground_(False)
+        label.setEditable_(False)
+        label.setSelectable_(False)
+        label.setFont_(NSFont.systemFontOfSize_(13.0))
+        label.setTextColor_(NSColor.whiteColor())
+        label.cell().setLineBreakMode_(4)  # NSLineBreakByTruncatingTail
+        card.addSubview_(label)
+
+        self._panel, self._label = panel, label
+
+    def show(self, message: str, seconds: float = config.TOAST_SECONDS) -> None:
+        """Display ``message`` for ``seconds``. Main thread only."""
+        self._ensure()
+        self._cancel_timer()
+        self._label.setStringValue_(message)
+        # Sit just above the listening pill so the two never overlap.
+        origin = _bottom_center_origin(
+            self._WIDTH, config.INDICATOR_BOTTOM_MARGIN + config.INDICATOR_HEIGHT + 14
+        )
+        self._panel.setFrameOrigin_(origin)
+        self._panel.orderFrontRegardless()
+        if seconds > 0:
+            self._timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                seconds, self._close_action, b"fire:", None, False
+            )
+
+    def _cancel_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.invalidate()
+            self._timer = None
+
+    def hide(self) -> None:
+        self._cancel_timer()
+        if self._panel is not None:
+            self._panel.orderOut_(None)
+
+
 class ResultWindow:
     """A small floating card with the transcript and a Copy button.
 
@@ -406,6 +473,7 @@ if __name__ == "__main__":
 
     overlay = Overlay(level_provider=_fake_level)
     window = ResultWindow()
+    toast = Toast()
 
     def _demo() -> None:
         print("showing listening pill…")
@@ -413,15 +481,20 @@ if __name__ == "__main__":
         AppHelper.callLater(2.5, lambda: overlay.show_transcribing())
         AppHelper.callLater(4.0, lambda: overlay.hide())
         AppHelper.callLater(
-            4.5,
+            4.3,
+            lambda: toast.show("Learned: “cube control” → “kubectl”", seconds=3.0),
+        )
+        AppHelper.callLater(
+            8.0,
             lambda: window.show(
                 "Hello world, this is the voice2text result window — click Copy.",
                 "Secure Keyboard Entry is on, so macOS blocked the paste.",
             ),
         )
-        AppHelper.callLater(12.0, AppHelper.stopEventLoop)
+        AppHelper.callLater(16.0, AppHelper.stopEventLoop)
 
     AppHelper.callAfter(_demo)
-    print("Running for ~12s. Watch the bottom-center of your main display.")
+    print("Running for ~16s. Watch the bottom-center of your main display.")
+    print("Expect: listening pill -> transcribing -> learning toast -> result window.")
     AppHelper.runEventLoop()
     print("done.")

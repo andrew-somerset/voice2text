@@ -23,14 +23,13 @@ import threading
 import time
 from typing import IO
 
-import numpy as np
 from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
 from PyObjCTools import AppHelper
 
 from voice2text import config
 from voice2text.corrections import CorrectionWatcher
-from voice2text.hotkey import HotkeyListener
-from voice2text.overlay import Overlay, ResultWindow
+from voice2text.hotkey import HotkeyListener, fn_key_conflict
+from voice2text.overlay import Overlay, ResultWindow, Toast
 from voice2text.paster import Paster
 from voice2text.recorder import Recorder
 from voice2text.transcriber import Transcriber
@@ -83,11 +82,16 @@ voice2text {_app_version()} — local push-to-talk dictation for macOS
     * The app that launched this script (Terminal, iTerm, ...) needs
       Input Monitoring, Accessibility, and Microphone permissions in
       System Settings -> Privacy & Security.
-    * Set System Settings -> Keyboard -> "Press \U0001f310 key to" -> "Do Nothing",
-      or macOS's built-in dictation will fight this app.
+    * Set System Settings -> Keyboard -> "Press \U0001f310 key to" -> "Do Nothing".
+      Otherwise a quick Fn tap opens the Emoji & Symbols picker over your work,
+      and macOS's own dictation competes for the microphone.
     * If a paste ever silently fails, Secure Keyboard Entry is likely on
       (e.g. Terminal menu -> Secure Keyboard Entry); turn it off. The transcript
       is still put on your clipboard and shown in a window so you never lose it.
+
+  Corrections: fix a dictated word in place and voice2text learns it — a toast
+  names what it picked up. Review anything learned with:
+      uv run python -m voice2text.vocabulary list
 
   Ctrl+C to quit.
 """
@@ -103,13 +107,24 @@ def _should_show_window(mode: str, pasted: bool) -> bool:
     return not pasted  # "on-failure"
 
 
+def _format_learned(learned: list[tuple[str, str]]) -> str:
+    """Toast text announcing what the app just learned from a user edit."""
+    if len(learned) == 1:
+        wrong, right = learned[0]
+        return f"Learned: “{wrong}” → “{right}”"
+    return f"Learned {len(learned)} corrections: " + ", ".join(f"“{w}” → “{r}”" for w, r in learned)
+
+
 def _worker_loop(
-    work_queue: queue.Queue[tuple[float, np.ndarray] | None],
+    work_queue: queue.Queue[float | None],
+    recorder: Recorder,
     transcriber: Transcriber,
     paster: Paster,
     overlay: Overlay,
     result_window: ResultWindow,
+    toast: Toast,
     window_mode: str,
+    toast_mode: str,
     vocabulary: Vocabulary,
     watcher: CorrectionWatcher,
 ) -> None:
@@ -123,11 +138,17 @@ def _worker_loop(
         item = work_queue.get()
         if item is None:
             break
-        t_keyup, audio = item
+        t_keyup = item
         try:
+            # Collect the closed utterance here rather than in the tap
+            # callback: this briefly waits for the audio block that was in
+            # flight at key-release so the final consonant is not clipped.
+            audio = recorder.take()
             # Learn from any edit the user made to the *previous* paste before
             # starting this one (best-effort; no-op where AX can't read).
-            watcher.check_for_correction()
+            learned = watcher.check_for_correction()
+            if learned and toast_mode != "never":
+                AppHelper.callAfter(toast.show, _format_learned(learned))
 
             audio_seconds = len(audio) / config.SAMPLE_RATE
             t_start = time.perf_counter()
@@ -156,6 +177,9 @@ def _worker_loop(
             if _should_show_window(window_mode, outcome.pasted):
                 reason = outcome.reason if not outcome.pasted else ""
                 AppHelper.callAfter(result_window.show, text, reason)
+            elif toast_mode == "always" and outcome.pasted:
+                preview = text if len(text) <= 60 else text[:57] + "…"
+                AppHelper.callAfter(toast.show, f"Pasted: {preview}")
 
             logger.info(
                 "%s %d chars | audio %.2fs | transcribe %.0fms | paste %.0fms | "
@@ -199,6 +223,24 @@ def main() -> None:
         action="store_true",
         help="disable learning custom vocabulary from your in-place corrections",
     )
+    parser.add_argument(
+        "--toast",
+        choices=config.TOAST_MODES,
+        default=config.TOAST_MODE,
+        help=(
+            "when to show the bottom-center status toast: learning (default, "
+            "only when a correction is learned), always, or never"
+        ),
+    )
+    parser.add_argument(
+        "--beam-size",
+        type=int,
+        default=config.BEAM_SIZE,
+        help=(
+            f"whisper beam search width (default: {config.BEAM_SIZE}; "
+            "1 or 0 selects faster, slightly less accurate greedy decoding)"
+        ),
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -225,8 +267,18 @@ def main() -> None:
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
+    # macOS's own Fn behaviour fights ours (emoji picker on tap). Warn loudly —
+    # this is a system setting we cannot change on the user's behalf.
+    conflict = fn_key_conflict()
+    if conflict:
+        print(f"WARNING: {conflict}\n", file=sys.stderr)
+
     t_load = time.perf_counter()
-    transcriber = Transcriber(model_name=args.model, remove_fillers_enabled=not args.keep_fillers)
+    transcriber = Transcriber(
+        model_name=args.model,
+        remove_fillers_enabled=not args.keep_fillers,
+        beam_size=args.beam_size,
+    )
     logger.info(
         "Model '%s' loaded and warmed up in %.0fms",
         args.model,
@@ -238,6 +290,7 @@ def main() -> None:
     paster = Paster()
     overlay = Overlay(level_provider=recorder.level)  # live waveform reacts to mic
     result_window = ResultWindow()
+    toast = Toast()
 
     vocabulary = Vocabulary()
     learn_enabled = config.LEARN_CORRECTIONS and not args.no_learn
@@ -250,16 +303,19 @@ def main() -> None:
     if terms:
         logger.info("Loaded %d custom vocabulary term(s)", len(terms))
 
-    work_queue: queue.Queue[tuple[float, np.ndarray] | None] = queue.Queue()
+    work_queue: queue.Queue[float | None] = queue.Queue()
     worker = threading.Thread(
         target=_worker_loop,
         args=(
             work_queue,
+            recorder,
             transcriber,
             paster,
             overlay,
             result_window,
+            toast,
             args.show_result_window,
+            args.toast,
             vocabulary,
             watcher,
         ),
@@ -277,10 +333,13 @@ def main() -> None:
         AppHelper.callAfter(overlay.show_listening)
 
     def on_release() -> None:
+        # stop() closes the utterance into the recorder's completed queue, so
+        # the worker can collect it later without a fast second press
+        # destroying it. Deliberately NOT calling take() here: it waits for the
+        # in-flight audio block, and a slow tap callback gets the event tap
+        # disabled by macOS.
         recorder.stop()
-        # Snapshot the audio here, not in the worker: the next Fn press clears
-        # the recorder buffer, which must never destroy a queued utterance.
-        work_queue.put((time.perf_counter(), recorder.take()))
+        work_queue.put(time.perf_counter())
         AppHelper.callAfter(overlay.show_transcribing)
 
     listener = HotkeyListener(on_press, on_release)

@@ -35,6 +35,57 @@ def _normalize(phrase: str) -> str:
     return re.sub(r"\s+", " ", phrase).strip().lower()
 
 
+def rejection_reason(wrong: str, right: str) -> str:
+    """Why ``wrong -> right`` is unsafe to learn, or "" if it is fine.
+
+    A substitution rewrites *every future transcript*, so a bad one is not a
+    one-off error — it is permanent corruption. This function is the gate that
+    was missing when the store taught itself ``end -> Write a message`` from a
+    chat box that had reverted to its placeholder after the message was sent;
+    every later dictation containing "end" was silently mangled.
+
+    Pure and stdlib-only so the rules are unit-tested without a mic or a model.
+    """
+    wrong_n, right_n = _normalize(wrong), _normalize(right)
+
+    if not wrong_n or not right_n:
+        return "empty"
+    if wrong_n == right_n:
+        return "identical"
+    if len(wrong_n) < config.CORRECTION_MIN_TRIGGER_CHARS:
+        return f"trigger {wrong_n!r} is too short to rewrite globally"
+
+    wrong_words = wrong_n.split()
+    # Reject only when the *whole* trigger is everyday words. A phrase with one
+    # distinctive word ("get hub" -> "GitHub") is a real mishearing and safe;
+    # "end" or "the end" would rewrite ordinary English everywhere.
+    if all(w in config.CORRECTION_STOPWORDS for w in wrong_words):
+        return f"trigger {wrong_n!r} is ordinary English"
+    if len(right_n) > len(wrong_n) * config.CORRECTION_MAX_LENGTH_RATIO:
+        return f"replacement {right_n!r} is far longer than {wrong_n!r}"
+    if len(right_n.split()) > len(wrong_words) + 2:
+        return f"replacement {right_n!r} adds too many words"
+    # A correction fixes how a word was *heard*; a wholly unrelated replacement
+    # is a sign the field was cleared or replaced rather than edited.
+    if not _plausibly_similar(wrong_n, right_n):
+        return f"{wrong_n!r} and {right_n!r} are not plausibly the same utterance"
+    return ""
+
+
+def _plausibly_similar(wrong: str, right: str) -> bool:
+    """True if two strings could be the same speech heard two ways.
+
+    Mishearings share sound: "cube control"/"kubectl", "get hub"/"github".
+    Requires either a shared first letter or meaningful character overlap, both
+    cheap proxies for phonetic similarity that need no pronunciation model.
+    """
+    import difflib
+
+    if wrong[0] == right[0]:
+        return True
+    return difflib.SequenceMatcher(None, wrong, right).ratio() >= 0.45
+
+
 class Vocabulary:
     """Load/save custom terms and learned substitutions."""
 
@@ -57,6 +108,34 @@ class Vocabulary:
                 self._terms = [str(t) for t in terms if str(t).strip()]
             if isinstance(subs, dict):
                 self._subs = {_normalize(k): str(v) for k, v in subs.items() if str(v).strip()}
+        self._purge_unsafe()
+
+    def _purge_unsafe(self) -> None:
+        """Drop stored substitutions that today's safety rules would refuse.
+
+        Existing stores were written before those rules existed and can hold
+        entries that corrupt every transcript (the shipped bug wrote
+        ``end -> Write a message``). Purging on load repairs them in place
+        instead of requiring the user to find and delete the JSON by hand.
+        """
+        with self._lock:
+            bad = {w: r for w, r in self._subs.items() if rejection_reason(w, r)}
+            if not bad:
+                return
+            for wrong in bad:
+                del self._subs[wrong]
+            # Terms only ever bias the prompt, but a term that came in with a
+            # bad substitution is just as likely to be junk.
+            orphaned = {_normalize(r) for r in bad.values()}
+            self._terms = [t for t in self._terms if _normalize(t) not in orphaned]
+            self._save()
+        for wrong, right in bad.items():
+            logger.warning(
+                "vocabulary: removed unsafe learned correction %r -> %r (%s)",
+                wrong,
+                right,
+                rejection_reason(wrong, right),
+            )
 
     def _save(self) -> None:
         with self._lock:
@@ -93,11 +172,14 @@ class Vocabulary:
     def learn(self, wrong: str, right: str) -> bool:
         """Learn a ``wrong -> right`` correction and add ``right`` as a term.
 
-        Returns True if anything changed. No-ops on empty/identical input.
+        Returns True if anything changed. Unsafe substitutions (see
+        :func:`rejection_reason`) are refused and logged rather than stored.
         """
         wrong_n = _normalize(wrong)
         right = re.sub(r"\s+", " ", right).strip()
-        if not wrong_n or not right or wrong_n == _normalize(right):
+        reason = rejection_reason(wrong_n, right)
+        if reason:
+            logger.info("vocabulary: refused to learn %r -> %r (%s)", wrong, right, reason)
             return False
         with self._lock:
             sub_changed = self._subs.get(wrong_n) != right
@@ -113,6 +195,12 @@ class Vocabulary:
             logger.info("vocabulary: added term %r", right)
         return sub_changed or term_new
 
+    def reset_terms(self) -> None:
+        """Drop all biasing terms (leaves substitutions alone)."""
+        with self._lock:
+            self._terms = []
+            self._save()
+
     def forget(self, wrong: str) -> bool:
         """Remove a learned ``wrong -> right`` substitution. Returns True if found."""
         wrong_n = _normalize(wrong)
@@ -125,12 +213,26 @@ class Vocabulary:
         return True
 
     def initial_prompt(self) -> str:
-        """A biasing prompt built from the terms, or "" if there are none."""
+        """A biasing prompt built from the terms, or "" if there are none.
+
+        Whisper treats ``initial_prompt`` as *text that preceded this audio*,
+        so it biases best when it reads like natural transcript rather than a
+        label. Terms are truncated to whole entries so the prompt never ends
+        mid-word, which would bias toward a fragment.
+        """
         with self._lock:
-            if not self._terms:
-                return ""
-            prompt = "Vocabulary: " + ", ".join(self._terms) + "."
-        return prompt[:_MAX_PROMPT_CHARS]
+            terms = list(self._terms)
+        if not terms:
+            return ""
+
+        prefix = "The following transcript uses these terms: "
+        out = prefix
+        for i, term in enumerate(terms):
+            piece = term if i == 0 else f", {term}"
+            if len(out) + len(piece) + 1 > _MAX_PROMPT_CHARS:
+                break
+            out += piece
+        return "" if out == prefix else out + "."
 
     def apply_substitutions(self, text: str) -> str:
         """Apply learned ``wrong -> right`` fixes to ``text`` (case-insensitive)."""
@@ -158,15 +260,40 @@ if __name__ == "__main__":
             "  python -m voice2text.vocabulary add <term>\n"
             "  python -m voice2text.vocabulary learn <wrong words> :: <right words>\n"
             "  python -m voice2text.vocabulary forget <wrong words>\n"
+            "  python -m voice2text.vocabulary clear\n"
+            "  python -m voice2text.vocabulary check <wrong words> :: <right words>\n"
             f"\nstore: {config.VOCAB_PATH}"
         )
         raise SystemExit(0)
 
     cmd = argv[0]
     if cmd == "list":
-        print("terms:", ", ".join(vocab.terms()) or "(none)")
+        terms = vocab.terms()
         subs = vocab.substitutions()
-        print("substitutions:", ", ".join(f"{k} -> {v}" for k, v in subs.items()) or "(none)")
+        print(f"store: {config.VOCAB_PATH}\n")
+        print(f"terms ({len(terms)}) — biased toward during transcription:")
+        for t in terms:
+            print(f"  {t}")
+        if not terms:
+            print("  (none)")
+        print(f"\nsubstitutions ({len(subs)}) — rewritten in every transcript:")
+        for k, v in subs.items():
+            print(f"  {k!r} -> {v!r}")
+        if not subs:
+            print("  (none)")
+        if subs:
+            print("\nRemove a wrong one with:  ... vocabulary forget <wrong words>")
+    elif cmd == "clear":
+        subs, terms = vocab.substitutions(), vocab.terms()
+        for wrong in subs:
+            vocab.forget(wrong)
+        vocab.reset_terms()
+        print(f"cleared {len(subs)} substitution(s) and {len(terms)} term(s)")
+    elif cmd == "check" and "::" in argv:
+        i = argv.index("::")
+        wrong, right = " ".join(argv[1:i]), " ".join(argv[i + 1 :])
+        reason = rejection_reason(wrong, right)
+        print(f"{wrong!r} -> {right!r}: {reason or 'would be accepted'}")
     elif cmd == "add" and len(argv) >= 2:
         term = " ".join(argv[1:])
         print(f"added {term!r}" if vocab.add_term(term) else f"{term!r} already present")
