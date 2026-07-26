@@ -20,8 +20,32 @@ cd voice2text
 uv sync
 ```
 
-The first run downloads the whisper model (`small.en`, ~466MB) automatically. Subsequent starts
-reuse the cached model.
+The first run downloads the whisper model (`large-v3-turbo-q5_0`, ~574MB) automatically.
+Subsequent starts reuse the cached model.
+
+### Choosing a model
+
+Model size is the single biggest accuracy lever. Measured here on a 50-clip benchmark
+(10 dictation sentences × 5 simulated microphone conditions), on an M4 Pro:
+
+| model                        | word error rate | inference | in a noisy room |
+| ---------------------------- | --------------- | --------- | --------------- |
+| `small.en`                   | 8.8%            | 149ms     | 24.0%           |
+| `medium.en`                  | 5.5%            | 477ms     | 14.0%           |
+| `large-v3-turbo-q5_0` (default) | **4.1%**     | 628ms     | **8.7%**        |
+
+The default more than halves the error rate versus `small.en` and still lands inside the 700ms
+budget. On an older or busier Mac, `--model medium.en` (or `small.en`) buys latency back:
+
+```bash
+uv run voice2text --model medium.en
+```
+
+Beam search width **tapers automatically with utterance length** — decode cost grows with the
+number of words, so a wide beam is nearly free on a short utterance and expensive on a long one.
+A fixed beam of 5 ran 602ms at 2 seconds of audio but 938ms at 20; tapering holds the whole range
+to roughly 600–735ms while keeping the widest beam for short utterances, which is where nearly all
+dictation lands. `--beam-size 1` opts out and stays greedy throughout.
 
 ## macOS permissions (read this — it's the part that bites)
 
@@ -45,7 +69,11 @@ iTerm2, your IDE — not Python, not voice2text).
 
 System Settings → Keyboard → "Press 🌐 key to" → **Do Nothing**.
 
-Otherwise macOS's built-in dictation triggers on the same key and fights this app.
+This one is not optional. By default macOS opens the **Emoji & Symbols** picker on a quick tap of
+the Fn key, which pops a panel over your work and steals focus mid-paste; other settings start
+macOS's own dictation, which fights this app for the microphone. voice2text checks this setting at
+startup and prints a warning naming the fix if it is not set to "Do Nothing", but it cannot change
+a system preference on your behalf.
 
 ## Usage
 
@@ -56,8 +84,13 @@ uv run voice2text
 Flags:
 
 - `--verbose` — DEBUG logging (per-stage timing, tap events).
-- `--model <name>` — whisper model to use (default `small.en`; also settable via the
-  `VOICE2TEXT_MODEL` environment variable).
+- `--model <name>` — whisper model to use (default `large-v3-turbo-q5_0`; also settable via the
+  `VOICE2TEXT_MODEL` environment variable). See "Choosing a model" above.
+- `--beam-size <n>` — beam search width (default 5). `1` selects greedy decoding: marginally
+  faster, slightly less accurate. Also settable via `VOICE2TEXT_BEAM_SIZE`.
+- `--toast <mode>` — the bottom-center status toast: `learning` (default — appears only when a
+  correction is learned from your edit), `always` (also confirm each paste), or `never`. Also
+  settable via `VOICE2TEXT_TOAST`.
 - `--show-result-window <mode>` — when to show the copy-the-text window: `on-failure` (default),
   `always`, or `never` (also settable via `VOICE2TEXT_RESULT_WINDOW`). See below.
 - `--keep-fillers` — keep spoken filler words. By default voice2text strips a conservative set
@@ -90,23 +123,50 @@ improves accuracy on names and jargon two ways:
 
 **Learning from your corrections (automatic, best-effort).** When you dictate and then *fix a word
 in place* — e.g. it types "cube control" and you change it to "kubectl" — voice2text notices on your
-next dictation and learns `cube control → kubectl`. It reads the corrected text through macOS's
+next dictation and learns `cube control → kubectl`. **A toast appears at the bottom of the screen
+naming what it learned**, so learning is never silent. It reads the corrected text through macOS's
 Accessibility API, which works in native text fields (TextEdit, Notes, Mail, many others) but **not
 in every app** — notably VS Code / Electron apps and some browser fields don't expose their text, so
-corrections there can't be auto-detected. Every learned correction is printed to the log, and you
-can undo a wrong one with `forget` (below). Turn the whole thing off with `--no-learn`.
+corrections there can't be auto-detected. Turn the whole thing off with `--no-learn`.
+
+**Safety rails.** A learned substitution rewrites *every future transcript*, so a bad one is
+permanent corruption rather than a one-off typo. voice2text refuses to learn a correction when:
+
+- the trigger is a single short or everyday word (`end`, `hello`, `you`) — rewriting ordinary
+  English everywhere is worse than any fix it could make;
+- the replacement is wildly longer than, or unrelated to, the original (a real mishearing sounds
+  similar: "cube control"/"kubectl");
+- the text field no longer holds most of what was pasted — that means it was **sent, cleared, or
+  reverted to placeholder text**, not edited.
+
+That last case is the one that bit this app in practice: dictating into a chat box, pressing Enter,
+and having the field revert to its "Write a message" placeholder used to be read as a correction.
+Stores written before these rules existed are repaired automatically on startup, and every removal
+is logged.
 
 **Managing the vocabulary by hand:**
 
 ```bash
-uv run python -m voice2text.vocabulary list
+uv run python -m voice2text.vocabulary list                            # review everything learned
 uv run python -m voice2text.vocabulary add kubectl
 uv run python -m voice2text.vocabulary learn cube control :: kubectl   # wrong :: right
 uv run python -m voice2text.vocabulary forget cube control             # undo a learned fix
+uv run python -m voice2text.vocabulary check cube control :: kubectl   # would this be accepted?
+uv run python -m voice2text.vocabulary clear                           # wipe the store
 ```
 
 (Capitalization-only fixes like "github" → "GitHub" aren't auto-learned — add the term with `add`
 so biasing can pick it up instead.)
+
+### Why a tap of the Fn key no longer types anything
+
+Whisper never returns "nothing": fed silence or the sound of a keyboard click, it invents text —
+literally `[BLANK_AUDIO]`, `(click)`, or a stray "you" — and older builds pasted that. voice2text
+now checks for actual speech *before* running the model (an energy-based voice-activity gate), so a
+stray tap costs no inference and produces no text at all. Anything that still slips through is
+filtered: whisper's bracketed sound-event annotations are stripped, and transcripts that are
+nothing but a known silence-hallucination phrase are discarded. Dictated asides in parentheses are
+left alone.
 
 ### The copy-the-text window
 

@@ -27,7 +27,11 @@ class TestTerms:
         assert v.initial_prompt() == ""
         v.add_term("kubectl")
         v.add_term("Postgres")
-        assert v.initial_prompt() == "Vocabulary: kubectl, Postgres."
+        prompt = v.initial_prompt()
+        # Phrased as natural preceding text — whisper treats initial_prompt as
+        # transcript context, so a label like "Vocabulary:" biases worse.
+        assert "kubectl" in prompt and "Postgres" in prompt
+        assert prompt.endswith(".")
 
 
 class TestSubstitutions:
